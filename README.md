@@ -19,7 +19,7 @@ Oggi i biglietti (solo codice a barre, non nominativi, con scadenza, comprati a 
 
 ## Stack
 
-Vite + React + TypeScript + Tailwind CSS, hosting GitHub Pages, backend Supabase (Auth, Postgres con RLS, Storage per i PDF, Edge Functions per email e verifiche lato server).
+Vite + React + TypeScript + Tailwind CSS, hosting GitHub Pages, backend Neon (Postgres serverless con Auth, Object Storage per i PDF e Functions per le operazioni privilegiate: verifica parola chiave, assegnazione atomica, invio email). Scelto dopo confronto con Supabase (limite 2 progetti free già raggiunto), Firebase, Appwrite, Nhost, Convex e auto-ospitamento: Postgres relazionale, niente pausa manuale per inattività (scale-to-zero con risveglio automatico), niente carta richiesta.
 
 ## Fasi
 
