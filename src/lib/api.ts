@@ -90,6 +90,50 @@ export type TicketInput = {
   expiry_date: string;
 };
 
+export type AvailabilityLimits = {
+  max_unpaid_tickets: number;
+  max_tickets_per_request: number;
+  expiry_warning_days: number;
+  my_unpaid_count: number;
+};
+
+// Biglietto assegnato a un socio: il codice voucher completo non viene mai
+// restituito dall'API, sta solo nel PDF scaricabile.
+export type MyTicket = {
+  assignment_id: string;
+  ticket_id: string;
+  chain_id: string;
+  chain_name: string;
+  progressivo: string | null;
+  pin: string | null;
+  expiry_date: string | null;
+  price_cents: number;
+  payment_status: 'unpaid' | 'paid';
+  assigned_at: string;
+};
+
+export type UnpaidUser = {
+  user_id: string;
+  full_name: string;
+  email: string;
+  tickets_count: number;
+  total_cents: number;
+  oldest_assigned_at: string;
+};
+
+export type UnpaidAssignment = {
+  assignment_id: string;
+  user_id: string;
+  full_name: string;
+  email: string;
+  chain_id: string;
+  chain_name: string;
+  progressivo: string | null;
+  expiry_date: string | null;
+  price_cents: number;
+  assigned_at: string;
+};
+
 export class ApiError extends Error {
   status: number;
   constructor(status: number, message: string) {
@@ -153,7 +197,11 @@ export const api = {
     call<{ profile: Profile }>('PUT', `/users/${id}/active`, { active }),
 
   // Fase 2: magazzino
-  availability: () => call<{ chains: ChainAvailability[] }>('GET', '/availability'),
+  availability: () =>
+    call<{ chains: ChainAvailability[]; limits: AvailabilityLimits }>(
+      'GET',
+      '/availability',
+    ),
   listChains: () => call<{ chains: Chain[] }>('GET', '/admin/chains'),
   createChain: (chain: Partial<Chain>) =>
     call<{ chain: Chain }>('POST', '/admin/chains', chain),
@@ -212,4 +260,37 @@ export const api = {
     call<{ url: string }>('GET', `/admin/tickets/${id}/pdf`),
   annulBatch: (id: string) =>
     call<{ ok: boolean; burned: number }>('POST', `/admin/batches/${id}/annul`, {}),
+
+  // Fase 3: richiesta biglietti e "da pagare"
+  requestTickets: (chainId: string, quantity: number) =>
+    call<{ tickets: MyTicket[]; total_cents: number }>('POST', '/requests', {
+      chain_id: chainId,
+      quantity,
+    }),
+  myTickets: () =>
+    call<{
+      tickets: MyTicket[];
+      unpaid_count: number;
+      unpaid_total_cents: number;
+      expiry_warning_days: number;
+    }>('GET', '/my/tickets'),
+  myTicketPdfUrl: (ticketId: string) =>
+    call<{ url: string }>('GET', `/my/tickets/${ticketId}/pdf`),
+  adminUnpaid: () =>
+    call<{ users: UnpaidUser[]; assignments: UnpaidAssignment[] }>(
+      'GET',
+      '/admin/unpaid',
+    ),
+  markPaid: (assignmentId: string) =>
+    call<{ ok: boolean; already_paid: boolean }>(
+      'POST',
+      `/admin/assignments/${assignmentId}/mark-paid`,
+      {},
+    ),
+  markAllPaid: (userId: string) =>
+    call<{ ok: boolean; marked: number; total_cents: number }>(
+      'POST',
+      `/admin/users/${userId}/mark-all-paid`,
+      {},
+    ),
 };

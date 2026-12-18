@@ -8,6 +8,8 @@ import {
   type Profile,
   type StockChain,
   type Ticket,
+  type UnpaidAssignment,
+  type UnpaidUser,
   type TicketInput,
 } from '../lib/api';
 import { EXTRACTOR_PROFILES, extractTicket } from '../lib/extractors';
@@ -31,10 +33,18 @@ const TICKET_STATUS_LABEL: Record<Ticket['status'], string> = {
   burned: 'Bruciato',
 };
 
-type Section = 'giacenze' | 'carica' | 'catene' | 'biglietti' | 'config' | 'utenti';
+type Section =
+  | 'giacenze'
+  | 'dapagare'
+  | 'carica'
+  | 'catene'
+  | 'biglietti'
+  | 'config'
+  | 'utenti';
 
 const SECTIONS: Array<{ key: Section; label: string }> = [
   { key: 'giacenze', label: 'Giacenze' },
+  { key: 'dapagare', label: 'Da pagare' },
   { key: 'carica', label: 'Carica lotto' },
   { key: 'catene', label: 'Catene' },
   { key: 'biglietti', label: 'Biglietti' },
@@ -80,6 +90,7 @@ export function AdminView({ currentUserId }: { currentUserId: string }) {
       {error && <p className="rounded bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
 
       {section === 'giacenze' && <StockSection notify={notify} fail={fail} />}
+      {section === 'dapagare' && <UnpaidSection notify={notify} fail={fail} />}
       {section === 'carica' && (
         <UploadSection
           notify={(text) => {
@@ -1103,5 +1114,157 @@ function UsersSection({
         </ul>
       )}
     </section>
+  );
+}
+
+// --- Da pagare ----------------------------------------------------------------
+
+function UnpaidSection({ notify, fail }: SectionProps) {
+  const [users, setUsers] = useState<UnpaidUser[] | null>(null);
+  const [assignments, setAssignments] = useState<UnpaidAssignment[]>([]);
+  const [busy, setBusy] = useState(false);
+
+  async function load() {
+    try {
+      const data = await api.adminUnpaid();
+      setUsers(data.users);
+      setAssignments(data.assignments);
+    } catch (err) {
+      fail(err);
+    }
+  }
+
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function markOne(assignment: UnpaidAssignment) {
+    if (
+      !window.confirm(
+        `Segnare come pagato il biglietto ${assignment.chain_name}` +
+          `${assignment.progressivo ? ` (progressivo ${assignment.progressivo})` : ''} ` +
+          `di ${assignment.full_name || assignment.email}, ` +
+          `${formatEuro(assignment.price_cents)}?`,
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    try {
+      await api.markPaid(assignment.assignment_id);
+      notify('Biglietto segnato come pagato.');
+      await load();
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function markAll(user: UnpaidUser) {
+    if (
+      !window.confirm(
+        `Segnare come pagati tutti i ${user.tickets_count} biglietti di ` +
+          `${user.full_name || user.email}, totale ${formatEuro(user.total_cents)}?`,
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    try {
+      const { marked, total_cents } = await api.markAllPaid(user.user_id);
+      notify(
+        `Segnati come pagati ${marked} biglietti per ${formatEuro(total_cents)}.`,
+      );
+      await load();
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!users) return <p className="text-sm text-slate-500">Caricamento…</p>;
+
+  const grandTotal = users.reduce((sum, u) => sum + u.total_cents, 0);
+
+  return (
+    <div className="space-y-6">
+      <section className="rounded-lg bg-white p-6 shadow">
+        <h2 className="mb-2 font-semibold">Biglietti da pagare</h2>
+        {users.length === 0 ? (
+          <p className="text-sm text-slate-500">
+            Nessun biglietto in sospeso: tutti i soci sono in pari.
+          </p>
+        ) : (
+          <>
+            <p className="mb-4 text-sm text-slate-600">
+              Totale da incassare: <strong>{formatEuro(grandTotal)}</strong> da{' '}
+              {users.length} {users.length === 1 ? 'socio' : 'soci'}. Quando un socio
+              paga in sede, spunta i suoi biglietti qui.
+            </p>
+            <div className="space-y-6">
+              {users.map((user) => (
+                <div key={user.user_id} className="rounded border border-slate-200 p-4">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <span className="min-w-0">
+                      <span className="block truncate font-medium">
+                        {user.full_name || user.email}
+                      </span>
+                      <span className="block truncate text-xs text-slate-500">
+                        {user.email} · {user.tickets_count}{' '}
+                        {user.tickets_count === 1 ? 'biglietto' : 'biglietti'} · più
+                        vecchio del {formatDate(user.oldest_assigned_at)}
+                      </span>
+                    </span>
+                    <span className="ml-auto font-semibold">
+                      {formatEuro(user.total_cents)}
+                    </span>
+                    <button
+                      className={buttonClass}
+                      disabled={busy}
+                      onClick={() => markAll(user)}
+                    >
+                      Segna tutto pagato
+                    </button>
+                  </div>
+                  <ul className="mt-3 divide-y divide-slate-100">
+                    {assignments
+                      .filter((a) => a.user_id === user.user_id)
+                      .map((assignment) => (
+                        <li
+                          key={assignment.assignment_id}
+                          className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 text-sm"
+                        >
+                          <span>
+                            {assignment.chain_name}
+                            {assignment.progressivo &&
+                              ` · progressivo ${assignment.progressivo}`}
+                            {' · scadenza '}
+                            {formatDate(assignment.expiry_date)}
+                            {' · assegnato il '}
+                            {formatDate(assignment.assigned_at)}
+                          </span>
+                          <span className="ml-auto font-medium">
+                            {formatEuro(assignment.price_cents)}
+                          </span>
+                          <button
+                            className={ghostButtonClass}
+                            disabled={busy}
+                            onClick={() => markOne(assignment)}
+                          >
+                            Segna pagato
+                          </button>
+                        </li>
+                      ))}
+                  </ul>
+                </div>
+              ))}
+            </div>
+          </>
+        )}
+      </section>
+    </div>
   );
 }

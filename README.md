@@ -30,14 +30,14 @@ Vite + React + TypeScript + Tailwind CSS, hosting GitHub Pages, backend Neon (Po
 
 ## Struttura del repository
 
-- `src/` — frontend React (routing hash: `#/login`, `#/registrazione`, `#/`, `#/admin`, `#/profilo`); `src/lib/extractors.ts` profili di estrazione PDF per catena, `src/lib/pdf.ts` lettura/divisione PDF nel browser (pdf.js + pdf-lib, caricati solo nella console admin)
+- `src/` — frontend React (routing hash: `#/login`, `#/registrazione`, `#/`, `#/biglietti`, `#/admin`, `#/profilo`); `src/lib/extractors.ts` profili di estrazione PDF per catena, `src/lib/pdf.ts` lettura/divisione PDF nel browser (pdf.js + pdf-lib, caricati solo nella console admin)
 - `functions/api/index.ts` — API unica (Neon Function, runtime Node 24, bundle esbuild ESM → zip `index.mjs`, script `scripts/build-function.mjs`). Driver DB `@neondatabase/serverless` (HTTP): il runtime delle Functions rifiuta i require dinamici dei moduli CommonJS come `pg`. Storage S3 firmato a mano (SigV4 con `node:crypto`), niente AWS SDK per lo stesso motivo
-- `db/` — script SQL versionati e idempotenti (`001_fase1.sql`: `profiles` e `config`; `002_fase2.sql`: `chains`, `batches`, `tickets`)
+- `db/` — script SQL versionati e idempotenti (`001_fase1.sql`: `profiles` e `config`; `002_fase2.sql`: `chains`, `batches`, `tickets`; `003_fase3.sql`: `assignments`)
 
 ## Fasi
 
 1. ✅ Scheletro, account, registrazione con parola chiave, configurazione, console admin (configurazione + gestione utenti).
 2. ✅ Magazzino: catene con prezzo proprio, caricamento lotto PDF con divisione in singoli biglietti ed estrazione (codice voucher univoco anti-duplicato, progressivo, scadenza, PIN) con anteprima di conferma, PDF singoli e originale nel bucket privato `tickets` (download solo via URL firmati temporanei), cruscotto giacenze FEFO, elenco biglietti con ricerca, annullamento lotto, vetrina disponibilità per i soci.
-3. Richiesta biglietti: assegnazione, "da pagare", PDF via email.
-4. Console admin: pagamenti, vendita in sede, registro.
-5. Notifiche email.
+3. ✅ Richiesta biglietti: assegnazione atomica FEFO in una sola statement SQL (lock riga profilo per il limite non pagati, `FOR UPDATE SKIP LOCKED` sui biglietti, guardia all-or-nothing), prezzo fotografato, limite biglietti non pagati e per richiesta da configurazione, pagina "I miei biglietti" con totale da pagare, avvisi scadenza e download PDF (URL firmato, solo per il proprietario; il codice voucher completo non passa mai dalle API socio), sezione admin "Da pagare" con totali per socio e spunta pagato singolo o totale.
+4. Vendita in sede e registro completo.
+5. Email (invio PDF, notifiche, verifica/reset) con provider da decidere: il CRAL non ha un dominio.

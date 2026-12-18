@@ -328,6 +328,48 @@ function parseChainInput(
   };
 }
 
+// --- Fase 3: richiesta biglietti, "da pagare", download socio ----------
+//
+// Assegnazione atomica in UNA sola statement SQL: blocco della riga del
+// profilo (serializza le richieste dello stesso socio, così il controllo
+// del limite non pagati non ha race), selezione FEFO con FOR UPDATE SKIP
+// LOCKED (due soci in contemporanea non ricevono mai lo stesso biglietto),
+// guardia sul conteggio (o tutti i biglietti richiesti o nessuno, mai
+// assegnazioni parziali), prezzo fotografato dalla catena. Il voucher_code
+// completo non viene mai restituito dalle API socio: sta solo nel PDF.
+
+async function readNumericConfig(): Promise<Record<string, number>> {
+  const { rows } = await pool.query<{ key: string; value: unknown }>(
+    "select key, value from public.config where key <> 'registration_keyword_hash'",
+  );
+  const config: Record<string, number> = {};
+  for (const row of rows) {
+    if (typeof row.value === 'number') config[row.key] = row.value;
+  }
+  return config;
+}
+
+type AssignedTicket = {
+  assignment_id: string;
+  ticket_id: string;
+  chain_id: string;
+  chain_name: string;
+  progressivo: string | null;
+  pin: string | null;
+  expiry_date: string | null;
+  price_cents: number;
+  payment_status: 'unpaid' | 'paid';
+  assigned_at: string;
+};
+
+const MY_TICKETS_SQL = `
+  select a.id as assignment_id, a.ticket_id, a.chain_id,
+         c.name as chain_name, t.progressivo, t.pin, t.expiry_date,
+         a.price_cents, a.payment_status, a.assigned_at
+  from public.assignments a
+  join public.tickets t on t.id = a.ticket_id
+  join public.chains c on c.id = a.chain_id`;
+
 const handler = {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
@@ -495,7 +537,21 @@ const handler = {
          group by c.id
          order by c.name asc`,
       );
-      return json(request, 200, { chains: rows });
+      const config = await readNumericConfig();
+      const { rows: unpaidRows } = await pool.query(
+        `select count(*)::int as n from public.assignments
+         where user_id = $1 and payment_status = 'unpaid'`,
+        [profile.id],
+      );
+      return json(request, 200, {
+        chains: rows,
+        limits: {
+          max_unpaid_tickets: config.max_unpaid_tickets ?? 4,
+          max_tickets_per_request: config.max_tickets_per_request ?? 10,
+          expiry_warning_days: config.expiry_warning_days ?? 30,
+          my_unpaid_count: unpaidRows[0]?.n ?? 0,
+        },
+      });
     }
 
     // --- Fase 2: catene (admin) -------------------------------------------
@@ -907,6 +963,265 @@ const handler = {
         );
       }
       return json(request, 200, { ok: true, burned: result.burned });
+    }
+
+    // --- Fase 3: richiesta biglietti (socio) ------------------------------
+    if (method === 'POST' && path === '/requests') {
+      const body = await readBody(request);
+      const chainId = typeof body.chain_id === 'string' ? body.chain_id : '';
+      const quantity = body.quantity;
+      if (!UUID_RE.test(chainId)) return error(request, 400, 'Catena non valida.');
+      if (!Number.isInteger(quantity) || (quantity as number) < 1 || (quantity as number) > 1000) {
+        return error(request, 400, 'Quantità non valida: indica quanti biglietti vuoi.');
+      }
+      const qty = quantity as number;
+      const { rows } = await pool.query(
+        `with cfg as (
+           select
+             coalesce((select (value #>> '{}')::int from public.config
+                       where key = 'max_unpaid_tickets'), 4) as max_unpaid,
+             coalesce((select (value #>> '{}')::int from public.config
+                       where key = 'max_tickets_per_request'), 10) as max_per_request
+         ),
+         chain as (
+           select id, name, price_cents, active
+           from public.chains where id = $1 for share
+         ),
+         prof as (
+           select id from public.profiles where id = $2 for update
+         ),
+         unpaid as (
+           select count(*)::int as n
+           from public.assignments a cross join prof
+           where a.user_id = $2 and a.payment_status = 'unpaid'
+         ),
+         picked as (
+           select t.id, t.progressivo, t.pin, t.expiry_date, t.created_at, t.page_number
+           from public.tickets t
+           cross join cfg cross join chain cross join unpaid
+           where t.chain_id = $1
+             and t.status = 'available'
+             and (t.expiry_date is null or t.expiry_date >= current_date)
+             and chain.active
+             and $3::int <= cfg.max_per_request
+             and unpaid.n + $3::int <= cfg.max_unpaid
+           order by t.expiry_date asc nulls last, t.created_at asc, t.page_number asc
+           limit $3::int
+           for update of t skip locked
+         ),
+         guard as (select count(*)::int as n from picked),
+         upd as (
+           update public.tickets t set status = 'assigned'
+           from picked p
+           where t.id = p.id and (select n from guard) = $3::int
+           returning t.id
+         ),
+         ins as (
+           insert into public.assignments (ticket_id, user_id, chain_id, price_cents)
+           select upd.id, $2::uuid, $1::uuid, (select price_cents from chain)
+           from upd
+           returning id, ticket_id, price_cents, assigned_at
+         )
+         select
+           (select name from chain) as chain_name,
+           (select active from chain) as chain_active,
+           (select max_unpaid from cfg) as max_unpaid,
+           (select max_per_request from cfg) as max_per_request,
+           (select n from unpaid) as unpaid_count,
+           (select count(*)::int from public.tickets
+            where chain_id = $1 and status = 'available'
+              and (expiry_date is null or expiry_date >= current_date)) as available_count,
+           coalesce((
+             select jsonb_agg(
+               jsonb_build_object(
+                 'assignment_id', ins.id,
+                 'ticket_id', ins.ticket_id,
+                 'chain_id', $1::uuid,
+                 'chain_name', (select name from chain),
+                 'progressivo', p.progressivo,
+                 'pin', p.pin,
+                 'expiry_date', p.expiry_date,
+                 'price_cents', ins.price_cents,
+                 'payment_status', 'unpaid',
+                 'assigned_at', ins.assigned_at
+               )
+               order by p.expiry_date asc nulls last, p.created_at asc, p.page_number asc
+             )
+             from ins join picked p on p.id = ins.ticket_id
+           ), '[]'::jsonb) as assigned`,
+        [chainId, profile.id, qty],
+      );
+      const result = rows[0] as {
+        chain_name: string | null;
+        chain_active: boolean | null;
+        max_unpaid: number;
+        max_per_request: number;
+        unpaid_count: number;
+        available_count: number;
+        assigned: AssignedTicket[];
+      };
+      if (!result.chain_name) return error(request, 404, 'Catena non trovata.');
+      if (!result.chain_active) {
+        return error(request, 409, 'Questa catena non è al momento disponibile.');
+      }
+      if (qty > result.max_per_request) {
+        return error(
+          request,
+          400,
+          `Puoi richiedere al massimo ${result.max_per_request} biglietti per volta.`,
+        );
+      }
+      if (result.unpaid_count + qty > result.max_unpaid) {
+        const remaining = Math.max(0, result.max_unpaid - result.unpaid_count);
+        return error(
+          request,
+          409,
+          remaining > 0
+            ? `Hai già ${result.unpaid_count} biglietti da pagare: con il limite di ` +
+                `${result.max_unpaid} puoi richiederne ancora ${remaining}. ` +
+                'Paga i biglietti in sospeso in sede per sbloccare nuove richieste.'
+            : `Hai già ${result.unpaid_count} biglietti da pagare, il massimo consentito ` +
+                `è ${result.max_unpaid}: paga i biglietti in sospeso in sede per ` +
+                'poterne richiedere altri.',
+        );
+      }
+      if (result.assigned.length < qty) {
+        return error(
+          request,
+          409,
+          result.available_count < qty
+            ? `Biglietti disponibili insufficienti per questa catena: ne restano ${result.available_count}.`
+            : 'Disponibilità insufficiente in questo momento: riprova tra poco o riduci la quantità.',
+        );
+      }
+      return json(request, 201, {
+        tickets: result.assigned,
+        total_cents: result.assigned.reduce((sum, t) => sum + t.price_cents, 0),
+      });
+    }
+
+    // --- Fase 3: i miei biglietti (socio) ---------------------------------
+    if (method === 'GET' && path === '/my/tickets') {
+      const { rows } = await pool.query(
+        `${MY_TICKETS_SQL}
+         where a.user_id = $1
+         order by a.assigned_at desc, t.expiry_date asc nulls last`,
+        [profile.id],
+      );
+      const config = await readNumericConfig();
+      const tickets = rows as AssignedTicket[];
+      return json(request, 200, {
+        tickets,
+        unpaid_count: tickets.filter((t) => t.payment_status === 'unpaid').length,
+        unpaid_total_cents: tickets
+          .filter((t) => t.payment_status === 'unpaid')
+          .reduce((sum, t) => sum + t.price_cents, 0),
+        expiry_warning_days: config.expiry_warning_days ?? 30,
+      });
+    }
+
+    const myPdfMatch = path.match(/^\/my\/tickets\/([0-9a-f-]{36})\/pdf$/i);
+    if (method === 'GET' && myPdfMatch) {
+      const { rows } = await pool.query<{
+        storage_key: string | null;
+        progressivo: string | null;
+      }>(
+        `select t.storage_key, t.progressivo
+         from public.assignments a
+         join public.tickets t on t.id = a.ticket_id
+         where a.ticket_id = $1 and a.user_id = $2`,
+        [myPdfMatch[1], profile.id],
+      );
+      // 404 anche se il biglietto esiste ma è di un altro socio: non
+      // riveliamo l'esistenza di biglietti altrui.
+      if (!rows[0]?.storage_key) return error(request, 404, 'Biglietto non trovato.');
+      const filename = rows[0].progressivo
+        ? `biglietto-${rows[0].progressivo}.pdf`
+        : 'biglietto.pdf';
+      const downloadUrl = presignGetUrl(rows[0].storage_key, filename, 300);
+      return json(request, 200, { url: downloadUrl, expires_in_seconds: 300 });
+    }
+
+    // --- Fase 3: da pagare (admin) ----------------------------------------
+    if (method === 'GET' && path === '/admin/unpaid') {
+      const denied = requireAdmin();
+      if (denied) return denied;
+      const { rows: users } = await pool.query(
+        `select p.id as user_id, p.full_name, p.email,
+                count(a.id)::int as tickets_count,
+                sum(a.price_cents)::int as total_cents,
+                min(a.assigned_at) as oldest_assigned_at
+         from public.assignments a
+         join public.profiles p on p.id = a.user_id
+         where a.payment_status = 'unpaid'
+         group by p.id, p.full_name, p.email
+         order by min(a.assigned_at) asc`,
+      );
+      const { rows: assignments } = await pool.query(
+        `select a.id as assignment_id, a.user_id, p.full_name, p.email,
+                a.chain_id, c.name as chain_name, t.progressivo, t.expiry_date,
+                a.price_cents, a.assigned_at
+         from public.assignments a
+         join public.profiles p on p.id = a.user_id
+         join public.tickets t on t.id = a.ticket_id
+         join public.chains c on c.id = a.chain_id
+         where a.payment_status = 'unpaid'
+         order by a.assigned_at asc`,
+      );
+      return json(request, 200, { users, assignments });
+    }
+
+    const markPaidMatch = path.match(
+      /^\/admin\/assignments\/([0-9a-f-]{36})\/mark-paid$/i,
+    );
+    if (method === 'POST' && markPaidMatch) {
+      const denied = requireAdmin();
+      if (denied) return denied;
+      const { rows } = await pool.query(
+        `update public.assignments
+         set payment_status = 'paid', paid_at = now(), paid_marked_by = $2
+         where id = $1 and payment_status = 'unpaid'
+         returning id, payment_status, paid_at`,
+        [markPaidMatch[1], profile.id],
+      );
+      if (rows[0]) {
+        return json(request, 200, { ok: true, already_paid: false, assignment: rows[0] });
+      }
+      const { rows: existing } = await pool.query(
+        'select id, payment_status, paid_at from public.assignments where id = $1',
+        [markPaidMatch[1]],
+      );
+      if (!existing[0]) return error(request, 404, 'Assegnazione non trovata.');
+      // Idempotente: già pagato, nessuna modifica.
+      return json(request, 200, { ok: true, already_paid: true, assignment: existing[0] });
+    }
+
+    const markAllPaidMatch = path.match(
+      /^\/admin\/users\/([0-9a-f-]{36})\/mark-all-paid$/i,
+    );
+    if (method === 'POST' && markAllPaidMatch) {
+      const denied = requireAdmin();
+      if (denied) return denied;
+      const { rows: userRows } = await pool.query(
+        'select id from public.profiles where id = $1',
+        [markAllPaidMatch[1]],
+      );
+      if (!userRows[0]) return error(request, 404, 'Utente non trovato.');
+      const { rows } = await pool.query(
+        `update public.assignments
+         set payment_status = 'paid', paid_at = now(), paid_marked_by = $2
+         where user_id = $1 and payment_status = 'unpaid'
+         returning price_cents`,
+        [markAllPaidMatch[1], profile.id],
+      );
+      return json(request, 200, {
+        ok: true,
+        marked: rows.length,
+        total_cents: rows.reduce(
+          (sum: number, r: { price_cents: number }) => sum + r.price_cents,
+          0,
+        ),
+      });
     }
 
     return error(request, 404, 'Risorsa non trovata.');

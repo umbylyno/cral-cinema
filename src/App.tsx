@@ -3,14 +3,21 @@ import { api, type Profile } from './lib/api';
 import { hasSession, signOut } from './lib/auth';
 import { LoginView, RegisterView, ActivateView } from './views/AuthViews';
 import { HomeView } from './views/HomeView';
+import { MyTicketsView } from './views/MyTicketsView';
 import { AdminView } from './views/AdminView';
 import { ProfileView } from './views/ProfileView';
 
-export type Route = 'login' | 'registrazione' | 'home' | 'admin' | 'profilo';
+export type Route = 'login' | 'registrazione' | 'home' | 'biglietti' | 'admin' | 'profilo';
 
 function routeFromHash(): Route {
   const hash = window.location.hash.replace(/^#\/?/, '');
-  if (hash === 'login' || hash === 'registrazione' || hash === 'admin' || hash === 'profilo') {
+  if (
+    hash === 'login' ||
+    hash === 'registrazione' ||
+    hash === 'biglietti' ||
+    hash === 'admin' ||
+    hash === 'profilo'
+  ) {
     return hash;
   }
   return 'home';
@@ -90,6 +97,8 @@ export default function App() {
     <Shell profile={profile} onSignOut={handleSignOut} route={route}>
       {route === 'admin' && profile.role === 'admin' ? (
         <AdminView currentUserId={profile.id} />
+      ) : route === 'biglietti' ? (
+        <MyTicketsView />
       ) : route === 'profilo' ? (
         <ProfileView profile={profile} />
       ) : (
@@ -118,7 +127,10 @@ function Shell({
           {profile?.active && (
             <nav className="flex items-center gap-3 text-sm">
               <a className={linkClass(route === 'home')} href="#/">
-                Biglietti
+                Catene
+              </a>
+              <a className={linkClass(route === 'biglietti')} href="#/biglietti">
+                I miei biglietti
               </a>
               {profile.role === 'admin' && (
                 <a className={linkClass(route === 'admin')} href="#/admin">
