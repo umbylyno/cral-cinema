@@ -8,6 +8,10 @@ export type Profile = {
   role: 'user' | 'admin';
   active: boolean;
   created_at: string;
+  // false = profilo creato dalla vendita in sede, non ancora registrato:
+  // si aggancia all'account quando la persona si registra con la stessa
+  // email e inserisce la parola chiave.
+  has_login: boolean;
 };
 
 export type AppConfig = {
@@ -50,6 +54,7 @@ export type StockChain = {
   assigned: number;
   sold_in_person: number;
   expired: number;
+  expired_value_cents: number;
   burned: number;
   nearest_expiry: string | null;
   expiring_soon: number;
@@ -108,8 +113,10 @@ export type MyTicket = {
   pin: string | null;
   expiry_date: string | null;
   price_cents: number;
-  payment_status: 'unpaid' | 'paid';
+  payment_status: 'unpaid' | 'paid' | 'cancelled';
+  source: 'online' | 'in_person';
   assigned_at: string;
+  cancelled_at: string | null;
 };
 
 export type UnpaidUser = {
@@ -133,6 +140,64 @@ export type UnpaidAssignment = {
   price_cents: number;
   assigned_at: string;
 };
+
+export type RegistryRow = {
+  assignment_id: string;
+  assigned_at: string;
+  user_id: string;
+  full_name: string;
+  email: string;
+  has_login: boolean;
+  chain_id: string;
+  chain_name: string;
+  progressivo: string | null;
+  expiry_date: string | null;
+  price_cents: number;
+  payment_status: 'unpaid' | 'paid' | 'cancelled';
+  source: 'online' | 'in_person';
+  sold_by_name: string | null;
+  cancelled_at: string | null;
+  cancelled: boolean;
+};
+
+export type RegistryTotals = {
+  total_rows: number;
+  paid_count: number;
+  paid_cents: number;
+  unpaid_count: number;
+  unpaid_cents: number;
+  cancelled_count: number;
+  cancelled_cents: number;
+};
+
+export type RegistryGroup = {
+  tickets_count: number;
+  paid_cents: number;
+  unpaid_cents: number;
+  cancelled_count: number;
+};
+
+export type RegistryFilters = {
+  from?: string;
+  to?: string;
+  chain_id?: string;
+  user_id?: string;
+  q?: string;
+  payment_status?: string;
+  source?: string;
+  include_cancelled?: boolean;
+  page?: number;
+  page_size?: number;
+};
+
+function registryParams(filters: RegistryFilters): URLSearchParams {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(filters)) {
+    if (value === undefined || value === '' || value === false) continue;
+    params.set(key, value === true ? '1' : String(value));
+  }
+  return params;
+}
 
 export class ApiError extends Error {
   status: number;
@@ -293,4 +358,71 @@ export const api = {
       `/admin/users/${userId}/mark-all-paid`,
       {},
     ),
+
+  // Fase 4: vendita in sede, registro, annullamento assegnazione
+  searchUsers: (q: string) =>
+    call<{ users: Profile[] }>(
+      'GET',
+      `/admin/users/search?q=${encodeURIComponent(q)}`,
+    ),
+  inPersonSale: (sale: {
+    profile_id?: string;
+    full_name?: string;
+    email?: string;
+    chain_id: string;
+    quantity: number;
+    payment: 'paid' | 'unpaid';
+  }) =>
+    call<{
+      profile: Profile;
+      profile_created: boolean;
+      tickets: MyTicket[];
+      total_cents: number;
+      payment_status: 'paid' | 'unpaid';
+    }>('POST', '/admin/in-person-sale', sale),
+  registry: (filters: RegistryFilters) =>
+    call<{
+      rows: RegistryRow[];
+      totals: RegistryTotals;
+      by_chain: Array<RegistryGroup & { chain_id: string; chain_name: string }>;
+      by_source: Array<RegistryGroup & { source: 'online' | 'in_person' }>;
+      page: number;
+      page_size: number;
+    }>('GET', `/admin/registry?${registryParams(filters)}`),
+  cancelAssignment: (assignmentId: string) =>
+    call<{ ok: boolean; previous_status: string; was_paid: boolean }>(
+      'POST',
+      `/admin/assignments/${assignmentId}/cancel`,
+      {},
+    ),
+  // Export CSV: risposta non JSON, scaricata come file dal browser.
+  // include_codes aggiunge i codici voucher: da usare solo se serve
+  // davvero, quel file contiene biglietti utilizzabili.
+  exportRegistry: async (
+    filters: RegistryFilters,
+    includeCodes: boolean,
+  ): Promise<void> => {
+    const params = registryParams(filters);
+    if (includeCodes) params.set('include_codes', '1');
+    const jwt = await getJwt();
+    const response = await fetch(`${API_URL}/admin/registry/export?${params}`, {
+      headers: { ...(jwt ? { Authorization: `Bearer ${jwt}` } : {}) },
+    });
+    if (!response.ok) {
+      const data = (await response.json().catch(() => ({}))) as {
+        error?: string;
+      };
+      throw new ApiError(
+        response.status,
+        data.error || `Errore ${response.status}.`,
+      );
+    }
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'registro-biglietti.csv';
+    link.click();
+    URL.revokeObjectURL(url);
+  },
 };

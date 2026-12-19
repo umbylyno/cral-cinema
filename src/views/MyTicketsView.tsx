@@ -82,7 +82,11 @@ export function MyTicketsView() {
             <div key={ticket.assignment_id} className="rounded-lg bg-white p-6 shadow">
               <div className="flex flex-wrap items-baseline justify-between gap-2">
                 <h2 className="font-semibold">{ticket.chain_name}</h2>
-                {ticket.payment_status === 'unpaid' ? (
+                {ticket.payment_status === 'cancelled' ? (
+                  <span className="rounded bg-slate-200 px-2 py-0.5 text-xs font-medium text-slate-600">
+                    Annullato
+                  </span>
+                ) : ticket.payment_status === 'unpaid' ? (
                   <span className="rounded bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-800">
                     Da pagare · {formatEuro(ticket.price_cents)}
                   </span>
@@ -95,30 +99,46 @@ export function MyTicketsView() {
               <p className="mt-2 text-sm text-slate-600">
                 {ticket.progressivo && <>Progressivo {ticket.progressivo} · </>}
                 {ticket.pin && <>PIN {ticket.pin} · </>}
-                Scadenza {formatDate(ticket.expiry_date)} · Assegnato il{' '}
+                Scadenza {formatDate(ticket.expiry_date)} ·{' '}
+                {ticket.source === 'in_person'
+                  ? 'Acquistato in sede il '
+                  : 'Assegnato il '}
                 {formatDate(ticket.assigned_at)}
               </p>
-              {expired && (
+              {ticket.payment_status === 'cancelled' && (
+                <p className="mt-2 rounded bg-slate-100 px-3 py-2 text-sm text-slate-600">
+                  Assegnazione annullata dall’amministratore
+                  {ticket.cancelled_at &&
+                    ` il ${formatDate(ticket.cancelled_at)}`}
+                  : questo biglietto non è più valido.
+                </p>
+              )}
+              {expired && ticket.payment_status !== 'cancelled' && (
                 <p className="mt-2 rounded bg-red-50 px-3 py-2 text-sm text-red-700">
                   Questo biglietto è scaduto.
                 </p>
               )}
-              {expiringSoon && (
+              {expiringSoon && ticket.payment_status !== 'cancelled' && (
                 <p className="mt-2 rounded bg-amber-50 px-3 py-2 text-sm text-amber-800">
                   {days === 0
                     ? 'Scade oggi: usalo subito.'
                     : `Scade tra ${days} ${days === 1 ? 'giorno' : 'giorni'}: non aspettare troppo.`}
                 </p>
               )}
-              <button
-                className="mt-4 rounded bg-slate-900 px-4 py-2 font-medium text-white hover:bg-slate-700"
-                onClick={() => download(ticket)}
-              >
-                Scarica PDF
-              </button>
-              <p className="mt-2 text-xs text-slate-500">
-                Presenta il PDF in biglietteria: contiene il codice da scansionare.
-              </p>
+              {ticket.payment_status !== 'cancelled' && (
+                <>
+                  <button
+                    className="mt-4 rounded bg-slate-900 px-4 py-2 font-medium text-white hover:bg-slate-700"
+                    onClick={() => download(ticket)}
+                  >
+                    Scarica PDF
+                  </button>
+                  <p className="mt-2 text-xs text-slate-500">
+                    Presenta il PDF in biglietteria: contiene il codice da
+                    scansionare.
+                  </p>
+                </>
+              )}
             </div>
           );
         })

@@ -26,6 +26,18 @@ export async function signIn(email: string, password: string) {
   return unwrap(auth.signIn.email({ email, password }));
 }
 
+// Cambio password (Better Auth): serve la password attuale; le altre
+// sessioni vengono chiuse, questa resta attiva.
+export async function changePassword(currentPassword: string, newPassword: string) {
+  return unwrap(
+    auth.changePassword({
+      currentPassword,
+      newPassword,
+      revokeOtherSessions: true,
+    }),
+  );
+}
+
 export async function signOut() {
   try {
     await auth.signOut();

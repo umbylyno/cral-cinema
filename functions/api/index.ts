@@ -10,6 +10,14 @@
 // SHA-256 salvato in config) e attiva il profilo. Finché il profilo non è
 // attivo, ogni altra API risponde 403. Così la parola chiave non sta mai
 // nel codice del sito e non servono segreti aggiuntivi nella Function.
+//
+// Fase 4: profiles.id è la chiave propria del profilo, il legame con
+// Neon Auth è auth_user_id. La vendita in sede può creare un profilo
+// senza login (auth_user_id NULL): quando la persona si registra con la
+// stessa email, /activate aggancia quel profilo invece di crearne uno
+// nuovo. Finché il profilo non è agganciato E attivo, le API restano
+// chiuse: un profilo senza login non deve diventare una scorciatoia
+// per saltare la parola chiave.
 
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
@@ -52,7 +60,30 @@ type Profile = {
   role: 'user' | 'admin';
   active: boolean;
   created_at: string;
+  has_login: boolean;
 };
+
+// Profilo interno: linked = agganciato all'account Auth che sta
+// chiamando; conflict = email già agganciata a un altro account Auth.
+type InternalProfile = Profile & { linked: boolean; conflict: boolean };
+
+const PROFILE_COLUMNS =
+  'id, email, full_name, role, active, created_at, (auth_user_id is not null) as has_login';
+
+// Vista pubblica del profilo: finché non è agganciato all'account che
+// chiama, risulta non attivo, così il frontend mostra l'attivazione con
+// parola chiave anche se l'admin ha attivato il profilo senza login.
+function publicProfile(profile: InternalProfile): Profile {
+  return {
+    id: profile.id,
+    email: profile.email,
+    full_name: profile.full_name,
+    role: profile.role,
+    active: profile.active && profile.linked,
+    created_at: profile.created_at,
+    has_login: profile.has_login,
+  };
+}
 
 function corsHeaders(request: Request): Record<string, string> {
   const origin = request.headers.get('origin') ?? '';
@@ -93,20 +124,54 @@ async function authenticate(
   }
 }
 
-// Crea il profilo alla prima chiamata autenticata (inattivo), poi lo restituisce.
+// Risolve il profilo dell'account Auth che chiama:
+// - agganciato (auth_user_id = sub del JWT): percorso normale;
+// - stessa email, auth_user_id NULL: profilo creato dalla vendita in
+//   sede, in attesa di aggancio tramite /activate con parola chiave;
+// - stessa email agganciata a un altro account: conflitto, tutto chiuso
+//   tranne /me e /activate (che risponde con un errore chiaro);
+// - nessun profilo: lo crea inattivo, come in fase 1.
 async function ensureProfile(user: {
   id: string;
   email: string;
   name: string;
-}): Promise<Profile> {
-  const { rows } = await pool.query(
-    `insert into public.profiles (id, email, full_name)
+}): Promise<InternalProfile> {
+  const { rows: linkedRows } = await pool.query(
+    `select ${PROFILE_COLUMNS} from public.profiles where auth_user_id = $1`,
+    [user.id],
+  );
+  if (linkedRows[0]) {
+    return { ...(linkedRows[0] as Profile), linked: true, conflict: false };
+  }
+  const { rows: emailRows } = await pool.query(
+    `select ${PROFILE_COLUMNS}, auth_user_id
+     from public.profiles where lower(email) = lower($1)`,
+    [user.email],
+  );
+  if (emailRows[0]) {
+    const row = emailRows[0] as Profile & { auth_user_id: string | null };
+    return {
+      ...row,
+      linked: false,
+      conflict: row.auth_user_id !== null,
+    };
+  }
+  const { rows: inserted } = await pool.query(
+    `insert into public.profiles (auth_user_id, email, full_name)
      values ($1, $2, $3)
-     on conflict (id) do update set email = excluded.email
-     returning id, email, full_name, role, active, created_at`,
+     on conflict do nothing
+     returning ${PROFILE_COLUMNS}`,
     [user.id, user.email, user.name],
   );
-  return rows[0] as Profile;
+  if (inserted[0]) {
+    return { ...(inserted[0] as Profile), linked: true, conflict: false };
+  }
+  // Corsa con un'altra chiamata simultanea: rileggi per auth_user_id.
+  const { rows: retry } = await pool.query(
+    `select ${PROFILE_COLUMNS} from public.profiles where auth_user_id = $1`,
+    [user.id],
+  );
+  return { ...(retry[0] as Profile), linked: true, conflict: false };
 }
 
 function sha256Hex(text: string): string {
@@ -358,17 +423,199 @@ type AssignedTicket = {
   pin: string | null;
   expiry_date: string | null;
   price_cents: number;
-  payment_status: 'unpaid' | 'paid';
+  payment_status: 'unpaid' | 'paid' | 'cancelled';
+  source: 'online' | 'in_person';
   assigned_at: string;
+  cancelled_at: string | null;
 };
 
 const MY_TICKETS_SQL = `
   select a.id as assignment_id, a.ticket_id, a.chain_id,
          c.name as chain_name, t.progressivo, t.pin, t.expiry_date,
-         a.price_cents, a.payment_status, a.assigned_at
+         a.price_cents, a.payment_status, a.source, a.assigned_at,
+         a.cancelled_at
   from public.assignments a
   join public.tickets t on t.id = a.ticket_id
   join public.chains c on c.id = a.chain_id`;
+
+// --- Fase 4: scaduti automatici ------------------------------------------
+//
+// Sweep lazy: a ogni chiamata rilevante (disponibilità, giacenze,
+// richiesta, vendita in sede, registro, elenco biglietti) i biglietti
+// disponibili con scadenza passata diventano 'expired'. Una sola UPDATE
+// economica, nessun job schedulato da mantenere; la selezione FEFO
+// escludeva già gli scaduti, qui si allineano anche giacenze e conteggi.
+async function sweepExpired(): Promise<void> {
+  await pool.query(
+    `update public.tickets set status = 'expired'
+     where status = 'available'
+       and expiry_date is not null
+       and expiry_date < current_date`,
+  );
+}
+
+// --- Fase 4: registro ------------------------------------------------------
+//
+// Equivalente digitale del foglio seriale -> acquirente: filtri condivisi
+// tra elenco ed export CSV. Le assegnazioni annullate sono escluse di
+// default (include_cancelled=1 per vederle, oppure payment_status
+// esplicito). Il codice voucher non compare nelle righe normali: solo
+// nell'export con include_codes=1, perché quel file diventerebbe un
+// mazzo di biglietti utilizzabili.
+const REGISTRY_FROM = `
+  from public.assignments a
+  join public.profiles p on p.id = a.user_id
+  join public.tickets t on t.id = a.ticket_id
+  join public.chains c on c.id = a.chain_id
+  left join public.profiles sb on sb.id = a.sold_by`;
+
+function parseRegistryFilters(
+  params: URLSearchParams,
+): { whereSql: string; values: unknown[] } | string {
+  const where: string[] = [];
+  const values: unknown[] = [];
+  const from = params.get('from') ?? '';
+  const to = params.get('to') ?? '';
+  const chainId = params.get('chain_id') ?? '';
+  const userId = params.get('user_id') ?? '';
+  const q = (params.get('q') ?? '').trim();
+  const paymentStatus = params.get('payment_status') ?? '';
+  const source = params.get('source') ?? '';
+  const includeCancelled =
+    params.get('include_cancelled') === '1' ||
+    params.get('include_cancelled') === 'true';
+
+  if (from && !DATE_RE.test(from)) return 'Data iniziale non valida (AAAA-MM-GG).';
+  if (to && !DATE_RE.test(to)) return 'Data finale non valida (AAAA-MM-GG).';
+  if (from && to && from > to) {
+    return 'Intervallo non valido: la data iniziale è dopo quella finale.';
+  }
+  if (chainId && !UUID_RE.test(chainId)) return 'Catena non valida.';
+  if (userId && !UUID_RE.test(userId)) return 'Socio non valido.';
+  if (
+    paymentStatus &&
+    !['unpaid', 'paid', 'cancelled'].includes(paymentStatus)
+  ) {
+    return 'Stato pagamento non valido.';
+  }
+  if (source && !['online', 'in_person'].includes(source)) {
+    return 'Canale non valido.';
+  }
+
+  if (from) {
+    values.push(from);
+    where.push(`a.assigned_at >= $${values.length}::date`);
+  }
+  if (to) {
+    values.push(to);
+    where.push(`a.assigned_at < ($${values.length}::date + interval '1 day')`);
+  }
+  if (chainId) {
+    values.push(chainId);
+    where.push(`a.chain_id = $${values.length}`);
+  }
+  if (userId) {
+    values.push(userId);
+    where.push(`a.user_id = $${values.length}`);
+  }
+  if (q) {
+    values.push(`%${q}%`);
+    where.push(
+      `(p.full_name ilike $${values.length} or p.email ilike $${values.length}` +
+        ` or t.progressivo ilike $${values.length})`,
+    );
+  }
+  if (paymentStatus) {
+    values.push(paymentStatus);
+    where.push(`a.payment_status = $${values.length}`);
+  } else if (!includeCancelled) {
+    where.push(`a.payment_status <> 'cancelled'`);
+  }
+  if (source) {
+    values.push(source);
+    where.push(`a.source = $${values.length}`);
+  }
+  return {
+    whereSql: where.length ? `where ${where.join(' and ')}` : '',
+    values,
+  };
+}
+
+// CSV per Excel italiano: separatore punto e virgola, decimali con la
+// virgola, BOM UTF-8 e righe CRLF, intestazioni in italiano.
+function csvField(value: unknown): string {
+  const text = value === null || value === undefined ? '' : String(value);
+  return /[";\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+function formatCsvDateTime(value: unknown): string {
+  if (!value) return '';
+  const date = new Date(value as string);
+  if (Number.isNaN(date.getTime())) return String(value);
+  return new Intl.DateTimeFormat('it-IT', {
+    timeZone: 'Europe/Rome',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  })
+    .format(date)
+    .replace(',', '');
+}
+
+function formatCsvDate(value: unknown): string {
+  if (!value) return '';
+  const text =
+    value instanceof Date ? value.toISOString().slice(0, 10) : String(value).slice(0, 10);
+  const match = text.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  return match ? `${match[3]}/${match[2]}/${match[1]}` : text;
+}
+
+function buildRegistryCsv(
+  rows: Array<Record<string, unknown>>,
+  includeCodes: boolean,
+): string {
+  const header = [
+    'Data',
+    'Socio',
+    'Email',
+    'Catena',
+    'Progressivo',
+    'Scadenza biglietto',
+    'Prezzo (euro)',
+    'Stato pagamento',
+    'Canale',
+    'Registrato da',
+    'Annullata',
+    ...(includeCodes ? ['Codice voucher'] : []),
+  ];
+  const paymentLabel: Record<string, string> = {
+    paid: 'Pagato',
+    unpaid: 'Da pagare',
+    cancelled: 'Annullata',
+  };
+  const lines = [header.map(csvField).join(';')];
+  for (const row of rows) {
+    const fields = [
+      formatCsvDateTime(row.assigned_at),
+      row.full_name,
+      row.email,
+      row.chain_name,
+      row.progressivo,
+      formatCsvDate(row.expiry_date),
+      ((row.price_cents as number) / 100).toFixed(2).replace('.', ','),
+      paymentLabel[row.payment_status as string] ?? row.payment_status,
+      row.source === 'in_person' ? 'In sede' : 'Online',
+      row.sold_by_name,
+      row.cancelled_at ? 'Sì' : 'No',
+      ...(includeCodes ? [row.voucher_code] : []),
+    ];
+    lines.push(fields.map(csvField).join(';'));
+  }
+  return `\uFEFF${lines.join('\r\n')}\r\n`;
+}
 
 const handler = {
   async fetch(request: Request): Promise<Response> {
@@ -388,10 +635,15 @@ const handler = {
     if (!user) return error(request, 401, 'Accesso non autenticato. Effettua il login.');
     const profile = await ensureProfile(user);
 
-    // Attivazione con parola chiave: unica API concessa ai profili inattivi
-    // insieme a /me.
+    // Attivazione con parola chiave: unica API concessa ai profili non
+    // attivi (o non ancora agganciati) insieme a /me. Con la parola chiave
+    // corretta, un profilo creato dalla vendita in sede con la stessa
+    // email viene agganciato a questo account: nome già presente
+    // conservato, storico e biglietti restano suoi.
     if (method === 'POST' && path === '/activate') {
-      if (profile.active) return json(request, 200, { profile });
+      if (profile.linked && profile.active) {
+        return json(request, 200, { profile: publicProfile(profile) });
+      }
       const body = await readBody(request);
       const keyword = typeof body.keyword === 'string' ? body.keyword : '';
       const { rows } = await pool.query(
@@ -403,19 +655,45 @@ const handler = {
         stored.length === given.length &&
         timingSafeEqual(Buffer.from(stored), Buffer.from(given));
       if (!match) return error(request, 403, 'Parola chiave non corretta.');
+      if (profile.conflict) {
+        return error(
+          request,
+          409,
+          'Questa email è già associata a un altro account: contatta ' +
+            'l’amministratore del CRAL per risolvere la situazione.',
+        );
+      }
       const { rows: updated } = await pool.query(
-        `update public.profiles set active = true where id = $1
-         returning id, email, full_name, role, active, created_at`,
-        [profile.id],
+        `update public.profiles
+         set active = true,
+             auth_user_id = $2,
+             full_name = case when full_name = '' then $3 else full_name end
+         where id = $1 and (auth_user_id is null or auth_user_id = $2)
+         returning ${PROFILE_COLUMNS}`,
+        [profile.id, user.id, user.name],
       );
-      return json(request, 200, { profile: updated[0] });
+      if (!updated[0]) {
+        return error(
+          request,
+          409,
+          'Profilo già associato a un altro account: contatta ' +
+            'l’amministratore del CRAL.',
+        );
+      }
+      return json(request, 200, {
+        profile: publicProfile({
+          ...(updated[0] as Profile),
+          linked: true,
+          conflict: false,
+        }),
+      });
     }
 
     if (method === 'GET' && path === '/me') {
-      return json(request, 200, { profile });
+      return json(request, 200, { profile: publicProfile(profile) });
     }
 
-    if (!profile.active) {
+    if (!profile.linked || !profile.active) {
       return error(
         request,
         403,
@@ -485,7 +763,7 @@ const handler = {
       const denied = requireAdmin();
       if (denied) return denied;
       const { rows } = await pool.query(
-        `select id, email, full_name, role, active, created_at
+        `select ${PROFILE_COLUMNS}
          from public.profiles order by created_at asc`,
       );
       return json(request, 200, { users: rows });
@@ -506,7 +784,7 @@ const handler = {
         }
         const { rows } = await pool.query(
           `update public.profiles set role = $2 where id = $1
-           returning id, email, full_name, role, active, created_at`,
+           returning ${PROFILE_COLUMNS}`,
           [targetId, body.role],
         );
         if (!rows[0]) return error(request, 404, 'Utente non trovato.');
@@ -517,7 +795,7 @@ const handler = {
       }
       const { rows } = await pool.query(
         `update public.profiles set active = $2 where id = $1
-         returning id, email, full_name, role, active, created_at`,
+         returning ${PROFILE_COLUMNS}`,
         [targetId, body.active],
       );
       if (!rows[0]) return error(request, 404, 'Utente non trovato.');
@@ -527,6 +805,7 @@ const handler = {
 
     // --- Fase 2: disponibilità per i soci --------------------------------
     if (method === 'GET' && path === '/availability') {
+      await sweepExpired();
       const { rows } = await pool.query(
         `select c.id, c.name, c.cinemas, c.conditions, c.price_cents,
                 count(t.id) filter (where t.status = 'available')::int as available,
@@ -796,6 +1075,7 @@ const handler = {
     if (method === 'GET' && path === '/admin/stock') {
       const denied = requireAdmin();
       if (denied) return denied;
+      await sweepExpired();
       const { rows: configRows } = await pool.query(
         "select value from public.config where key = 'expiry_warning_days'",
       );
@@ -807,6 +1087,8 @@ const handler = {
                 count(t.id) filter (where t.status = 'assigned')::int as assigned,
                 count(t.id) filter (where t.status = 'sold_in_person')::int as sold_in_person,
                 count(t.id) filter (where t.status = 'expired')::int as expired,
+                (count(t.id) filter (where t.status = 'expired') * c.price_cents)::int
+                  as expired_value_cents,
                 count(t.id) filter (where t.status = 'burned')::int as burned,
                 min(t.expiry_date) filter (where t.status = 'available') as nearest_expiry,
                 count(t.id) filter (
@@ -839,6 +1121,7 @@ const handler = {
     if (method === 'GET' && path === '/admin/tickets') {
       const denied = requireAdmin();
       if (denied) return denied;
+      await sweepExpired();
       const params = url.searchParams;
       const chainId = params.get('chain_id') ?? '';
       const status = params.get('status') ?? '';
@@ -967,6 +1250,7 @@ const handler = {
 
     // --- Fase 3: richiesta biglietti (socio) ------------------------------
     if (method === 'POST' && path === '/requests') {
+      await sweepExpired();
       const body = await readBody(request);
       const chainId = typeof body.chain_id === 'string' ? body.chain_id : '';
       const quantity = body.quantity;
@@ -1043,7 +1327,9 @@ const handler = {
                  'expiry_date', p.expiry_date,
                  'price_cents', ins.price_cents,
                  'payment_status', 'unpaid',
-                 'assigned_at', ins.assigned_at
+                 'source', 'online',
+                 'assigned_at', ins.assigned_at,
+                 'cancelled_at', null
                )
                order by p.expiry_date asc nulls last, p.created_at asc, p.page_number asc
              )
@@ -1129,7 +1415,8 @@ const handler = {
         `select t.storage_key, t.progressivo
          from public.assignments a
          join public.tickets t on t.id = a.ticket_id
-         where a.ticket_id = $1 and a.user_id = $2`,
+         where a.ticket_id = $1 and a.user_id = $2
+           and a.payment_status <> 'cancelled'`,
         [myPdfMatch[1], profile.id],
       );
       // 404 anche se il biglietto esiste ma è di un altro socio: non
@@ -1192,6 +1479,9 @@ const handler = {
         [markPaidMatch[1]],
       );
       if (!existing[0]) return error(request, 404, 'Assegnazione non trovata.');
+      if (existing[0].payment_status === 'cancelled') {
+        return error(request, 409, 'Assegnazione annullata: non può essere segnata come pagata.');
+      }
       // Idempotente: già pagato, nessuna modifica.
       return json(request, 200, { ok: true, already_paid: true, assignment: existing[0] });
     }
@@ -1221,6 +1511,361 @@ const handler = {
           (sum: number, r: { price_cents: number }) => sum + r.price_cents,
           0,
         ),
+      });
+    }
+
+    // --- Fase 4: ricerca profili per la vendita in sede (admin) -----------
+    if (method === 'GET' && path === '/admin/users/search') {
+      const denied = requireAdmin();
+      if (denied) return denied;
+      const q = (url.searchParams.get('q') ?? '').trim();
+      const { rows } = await pool.query(
+        `select ${PROFILE_COLUMNS}
+         from public.profiles
+         where $1 = '' or full_name ilike '%' || $1 || '%'
+            or email ilike '%' || $1 || '%'
+         order by full_name asc, email asc
+         limit 20`,
+        [q],
+      );
+      return json(request, 200, { users: rows });
+    }
+
+    // --- Fase 4: vendita in sede (admin) ----------------------------------
+    // Stessa assegnazione atomica FEFO della richiesta online, ma senza
+    // limite ai non pagati: l'admin è presente e decide lui. Se sceglie
+    // "da pagare", quei biglietti contano poi nel limite per le richieste
+    // online del socio. Il profilo può essere esistente (profile_id) o
+    // nuovo senza login (full_name + email): se l'email esiste già, il
+    // profilo viene riusato, mai duplicato.
+    if (method === 'POST' && path === '/admin/in-person-sale') {
+      const denied = requireAdmin();
+      if (denied) return denied;
+      await sweepExpired();
+      const body = await readBody(request);
+      const chainId = typeof body.chain_id === 'string' ? body.chain_id : '';
+      const quantity = body.quantity;
+      const payment = body.payment;
+      if (!UUID_RE.test(chainId)) return error(request, 400, 'Catena non valida.');
+      if (
+        !Number.isInteger(quantity) ||
+        (quantity as number) < 1 ||
+        (quantity as number) > 100
+      ) {
+        return error(request, 400, 'Quantità non valida: da 1 a 100 biglietti.');
+      }
+      if (payment !== 'paid' && payment !== 'unpaid') {
+        return error(request, 400, 'Pagamento non valido: "paid" oppure "unpaid".');
+      }
+      const qty = quantity as number;
+
+      let target: Profile | null = null;
+      let profileCreated = false;
+      const profileId = typeof body.profile_id === 'string' ? body.profile_id : '';
+      if (profileId) {
+        if (!UUID_RE.test(profileId)) return error(request, 400, 'Profilo non valido.');
+        const { rows } = await pool.query(
+          `select ${PROFILE_COLUMNS} from public.profiles where id = $1`,
+          [profileId],
+        );
+        if (!rows[0]) return error(request, 404, 'Profilo non trovato.');
+        target = rows[0] as Profile;
+      } else {
+        const fullName =
+          typeof body.full_name === 'string' ? body.full_name.trim() : '';
+        const email =
+          typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+        if (!fullName) return error(request, 400, 'Il nome del socio è obbligatorio.');
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+          return error(request, 400, 'Email non valida.');
+        }
+        const { rows: inserted } = await pool.query(
+          `insert into public.profiles (email, full_name)
+           select $1, $2
+           where not exists (
+             select 1 from public.profiles where lower(email) = $1
+           )
+           on conflict (email) do nothing
+           returning ${PROFILE_COLUMNS}`,
+          [email, fullName],
+        );
+        if (inserted[0]) {
+          target = inserted[0] as Profile;
+          profileCreated = true;
+        } else {
+          const { rows: existing } = await pool.query(
+            `select ${PROFILE_COLUMNS} from public.profiles
+             where lower(email) = $1`,
+            [email],
+          );
+          if (!existing[0]) {
+            return error(request, 409, 'Profilo non creato: riprova.');
+          }
+          target = existing[0] as Profile;
+        }
+      }
+
+      const { rows } = await pool.query(
+        `with chain as (
+           select id, name, price_cents, active
+           from public.chains where id = $1 for share
+         ),
+         prof as (
+           select id from public.profiles where id = $2 for update
+         ),
+         picked as (
+           select t.id, t.progressivo, t.pin, t.expiry_date, t.created_at, t.page_number
+           from public.tickets t
+           cross join chain cross join prof
+           where t.chain_id = $1
+             and t.status = 'available'
+             and (t.expiry_date is null or t.expiry_date >= current_date)
+             and chain.active
+           order by t.expiry_date asc nulls last, t.created_at asc, t.page_number asc
+           limit $3::int
+           for update of t skip locked
+         ),
+         guard as (select count(*)::int as n from picked),
+         upd as (
+           update public.tickets t set status = 'sold_in_person'
+           from picked p
+           where t.id = p.id and (select n from guard) = $3::int
+           returning t.id
+         ),
+         ins as (
+           insert into public.assignments
+             (ticket_id, user_id, chain_id, price_cents, payment_status,
+              paid_at, paid_marked_by, source, sold_by)
+           select upd.id, $2::uuid, $1::uuid, (select price_cents from chain),
+                  $4::text,
+                  case when $4::text = 'paid' then now() end,
+                  case when $4::text = 'paid' then $5::uuid end,
+                  'in_person', $5::uuid
+           from upd
+           returning id, ticket_id, price_cents, assigned_at
+         )
+         select
+           (select name from chain) as chain_name,
+           (select active from chain) as chain_active,
+           (select count(*)::int from public.tickets
+            where chain_id = $1 and status = 'available'
+              and (expiry_date is null or expiry_date >= current_date))
+             as available_count,
+           coalesce((
+             select jsonb_agg(
+               jsonb_build_object(
+                 'assignment_id', ins.id,
+                 'ticket_id', ins.ticket_id,
+                 'chain_id', $1::uuid,
+                 'chain_name', (select name from chain),
+                 'progressivo', p.progressivo,
+                 'pin', p.pin,
+                 'expiry_date', p.expiry_date,
+                 'price_cents', ins.price_cents,
+                 'payment_status', $4::text,
+                 'source', 'in_person',
+                 'assigned_at', ins.assigned_at,
+                 'cancelled_at', null
+               )
+               order by p.expiry_date asc nulls last, p.created_at asc, p.page_number asc
+             )
+             from ins join picked p on p.id = ins.ticket_id
+           ), '[]'::jsonb) as assigned`,
+        [chainId, target.id, qty, payment, profile.id],
+      );
+      const result = rows[0] as {
+        chain_name: string | null;
+        chain_active: boolean | null;
+        available_count: number;
+        assigned: AssignedTicket[];
+      };
+      if (!result.chain_name) return error(request, 404, 'Catena non trovata.');
+      if (!result.chain_active) {
+        return error(request, 409, 'Questa catena non è al momento disponibile.');
+      }
+      if (result.assigned.length < qty) {
+        return error(
+          request,
+          409,
+          result.available_count < qty
+            ? `Biglietti disponibili insufficienti per questa catena: ne restano ${result.available_count}.`
+            : 'Disponibilità insufficiente in questo momento: riprova tra poco o riduci la quantità.',
+        );
+      }
+      return json(request, 201, {
+        profile: target,
+        profile_created: profileCreated,
+        tickets: result.assigned,
+        total_cents: result.assigned.reduce((sum, t) => sum + t.price_cents, 0),
+        payment_status: payment,
+      });
+    }
+
+    // --- Fase 4: registro ed export CSV (admin) ---------------------------
+    if (
+      method === 'GET' &&
+      (path === '/admin/registry' || path === '/admin/registry/export')
+    ) {
+      const denied = requireAdmin();
+      if (denied) return denied;
+      await sweepExpired();
+      const filters = parseRegistryFilters(url.searchParams);
+      if (typeof filters === 'string') return error(request, 400, filters);
+      const { whereSql, values } = filters;
+
+      if (path === '/admin/registry/export') {
+        const includeCodes = url.searchParams.get('include_codes') === '1';
+        const { rows } = await pool.query(
+          `select a.assigned_at, p.full_name, p.email, c.name as chain_name,
+                  t.progressivo, t.expiry_date, a.price_cents,
+                  a.payment_status, a.source,
+                  sb.full_name as sold_by_name, a.cancelled_at
+                  ${includeCodes ? ', t.voucher_code' : ''}
+           ${REGISTRY_FROM}
+           ${whereSql}
+           order by a.assigned_at asc, a.id asc
+           limit 10000`,
+          values,
+        );
+        const csv = buildRegistryCsv(
+          rows as Array<Record<string, unknown>>,
+          includeCodes,
+        );
+        return new Response(csv, {
+          status: 200,
+          headers: {
+            ...corsHeaders(request),
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition':
+              'attachment; filename="registro-biglietti.csv"',
+          },
+        });
+      }
+
+      const page = Math.max(
+        1,
+        Number.parseInt(url.searchParams.get('page') ?? '1', 10) || 1,
+      );
+      const pageSize = Math.min(
+        100,
+        Math.max(
+          1,
+          Number.parseInt(url.searchParams.get('page_size') ?? '50', 10) || 50,
+        ),
+      );
+      const { rows: totalsRows } = await pool.query(
+        `select count(*)::int as total_rows,
+                count(*) filter (where a.payment_status = 'paid')::int as paid_count,
+                coalesce(sum(a.price_cents) filter
+                  (where a.payment_status = 'paid'), 0)::int as paid_cents,
+                count(*) filter (where a.payment_status = 'unpaid')::int as unpaid_count,
+                coalesce(sum(a.price_cents) filter
+                  (where a.payment_status = 'unpaid'), 0)::int as unpaid_cents,
+                count(*) filter (where a.payment_status = 'cancelled')::int as cancelled_count,
+                coalesce(sum(a.price_cents) filter
+                  (where a.payment_status = 'cancelled'), 0)::int as cancelled_cents
+         ${REGISTRY_FROM}
+         ${whereSql}`,
+        values,
+      );
+      const { rows: byChain } = await pool.query(
+        `select c.id as chain_id, c.name as chain_name,
+                count(*) filter (where a.payment_status <> 'cancelled')::int as tickets_count,
+                coalesce(sum(a.price_cents) filter
+                  (where a.payment_status = 'paid'), 0)::int as paid_cents,
+                coalesce(sum(a.price_cents) filter
+                  (where a.payment_status = 'unpaid'), 0)::int as unpaid_cents,
+                count(*) filter (where a.payment_status = 'cancelled')::int as cancelled_count
+         ${REGISTRY_FROM}
+         ${whereSql}
+         group by c.id, c.name
+         order by c.name asc`,
+        values,
+      );
+      const { rows: bySource } = await pool.query(
+        `select a.source,
+                count(*) filter (where a.payment_status <> 'cancelled')::int as tickets_count,
+                coalesce(sum(a.price_cents) filter
+                  (where a.payment_status = 'paid'), 0)::int as paid_cents,
+                coalesce(sum(a.price_cents) filter
+                  (where a.payment_status = 'unpaid'), 0)::int as unpaid_cents,
+                count(*) filter (where a.payment_status = 'cancelled')::int as cancelled_count
+         ${REGISTRY_FROM}
+         ${whereSql}
+         group by a.source
+         order by a.source asc`,
+        values,
+      );
+      const { rows } = await pool.query(
+        `select a.id as assignment_id, a.assigned_at, a.user_id,
+                p.full_name, p.email,
+                (p.auth_user_id is not null) as has_login,
+                a.chain_id, c.name as chain_name, t.progressivo,
+                t.expiry_date, a.price_cents, a.payment_status, a.source,
+                sb.full_name as sold_by_name, a.cancelled_at,
+                (a.payment_status = 'cancelled') as cancelled
+         ${REGISTRY_FROM}
+         ${whereSql}
+         order by a.assigned_at desc, a.id desc
+         limit $${values.length + 1} offset $${values.length + 2}`,
+        [...values, pageSize, (page - 1) * pageSize],
+      );
+      return json(request, 200, {
+        rows,
+        totals: totalsRows[0],
+        by_chain: byChain,
+        by_source: bySource,
+        page,
+        page_size: pageSize,
+      });
+    }
+
+    // --- Fase 4: annullamento assegnazione (admin) ------------------------
+    // Il biglietto viene bruciato (il codice è già stato consegnato e non
+    // può tornare a magazzino) e l'assegnazione resta nel registro come
+    // annullata: debito e totali la escludono. Se era già pagata, la
+    // risposta lo segnala: l'eventuale rimborso si gestisce fuori sistema.
+    const cancelMatch = path.match(
+      /^\/admin\/assignments\/([0-9a-f-]{36})\/cancel$/i,
+    );
+    if (method === 'POST' && cancelMatch) {
+      const denied = requireAdmin();
+      if (denied) return denied;
+      const { rows } = await pool.query(
+        `with target as (
+           select id, ticket_id, payment_status
+           from public.assignments where id = $1
+         ),
+         upd as (
+           update public.assignments
+           set payment_status = 'cancelled', cancelled_at = now(),
+               cancelled_by = $2
+           where id = $1 and payment_status <> 'cancelled'
+           returning id, ticket_id
+         ),
+         burn as (
+           update public.tickets set status = 'burned'
+           where id in (select ticket_id from upd)
+           returning id
+         )
+         select (select payment_status from target) as previous_status,
+                exists (select 1 from upd) as cancelled`,
+        [cancelMatch[1], profile.id],
+      );
+      const result = rows[0] as {
+        previous_status: string | null;
+        cancelled: boolean;
+      };
+      if (!result?.previous_status) {
+        return error(request, 404, 'Assegnazione non trovata.');
+      }
+      if (!result.cancelled) {
+        return error(request, 409, 'Assegnazione già annullata.');
+      }
+      return json(request, 200, {
+        ok: true,
+        previous_status: result.previous_status,
+        was_paid: result.previous_status === 'paid',
       });
     }
 

@@ -8,6 +8,10 @@ import {
   type Profile,
   type StockChain,
   type Ticket,
+  type RegistryFilters,
+  type RegistryGroup,
+  type RegistryRow,
+  type RegistryTotals,
   type UnpaidAssignment,
   type UnpaidUser,
   type TicketInput,
@@ -35,7 +39,9 @@ const TICKET_STATUS_LABEL: Record<Ticket['status'], string> = {
 
 type Section =
   | 'giacenze'
+  | 'vendita'
   | 'dapagare'
+  | 'registro'
   | 'carica'
   | 'catene'
   | 'biglietti'
@@ -44,7 +50,9 @@ type Section =
 
 const SECTIONS: Array<{ key: Section; label: string }> = [
   { key: 'giacenze', label: 'Giacenze' },
+  { key: 'vendita', label: 'Vendita in sede' },
   { key: 'dapagare', label: 'Da pagare' },
+  { key: 'registro', label: 'Registro' },
   { key: 'carica', label: 'Carica lotto' },
   { key: 'catene', label: 'Catene' },
   { key: 'biglietti', label: 'Biglietti' },
@@ -90,7 +98,9 @@ export function AdminView({ currentUserId }: { currentUserId: string }) {
       {error && <p className="rounded bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
 
       {section === 'giacenze' && <StockSection notify={notify} fail={fail} />}
+      {section === 'vendita' && <InPersonSaleSection notify={notify} fail={fail} />}
       {section === 'dapagare' && <UnpaidSection notify={notify} fail={fail} />}
+      {section === 'registro' && <RegistrySection notify={notify} fail={fail} />}
       {section === 'carica' && (
         <UploadSection
           notify={(text) => {
@@ -176,6 +186,7 @@ function StockSection({ notify, fail }: SectionProps) {
                   <th className="py-2 pr-3">Prezzo</th>
                   <th className="py-2 pr-3">Disponibili</th>
                   <th className="py-2 pr-3">Scadenza più vicina</th>
+                  <th className="py-2 pr-3">Scaduti invenduti</th>
                   <th className="py-2">Altri stati</th>
                 </tr>
               </thead>
@@ -206,9 +217,18 @@ function StockSection({ notify, fail }: SectionProps) {
                       )}
                     </td>
                     <td className="py-2 pr-3">{formatDate(chain.nearest_expiry)}</td>
+                    <td className="py-2 pr-3">
+                      {chain.expired > 0 ? (
+                        <span className="font-medium text-red-700">
+                          {chain.expired} · {formatEuro(chain.expired_value_cents)}
+                        </span>
+                      ) : (
+                        <span className="text-slate-400">0</span>
+                      )}
+                    </td>
                     <td className="py-2 text-xs text-slate-500">
                       Assegnati {chain.assigned} · In sede {chain.sold_in_person} ·
-                      Scaduti {chain.expired} · Bruciati {chain.burned}
+                      Bruciati {chain.burned}
                     </td>
                   </tr>
                 ))}
@@ -1092,6 +1112,11 @@ function UsersSection({
               <span className="text-xs text-slate-500">
                 {user.role === 'admin' ? 'Amministratore' : 'Socio'} ·{' '}
                 {user.active ? 'Attivo' : 'Non attivo'}
+                {!user.has_login && (
+                  <span className="ml-2 rounded bg-slate-200 px-2 py-0.5 text-xs font-medium text-slate-600">
+                    senza account
+                  </span>
+                )}
               </span>
               {user.id !== currentUserId && (
                 <span className="ml-auto flex gap-2">
@@ -1261,6 +1286,678 @@ function UnpaidSection({ notify, fail }: SectionProps) {
                   </ul>
                 </div>
               ))}
+            </div>
+          </>
+        )}
+      </section>
+    </div>
+  );
+}
+
+// --- Vendita in sede ----------------------------------------------------------
+
+function InPersonSaleSection({ notify, fail }: SectionProps) {
+  const [query, setQuery] = useState('');
+  const [results, setResults] = useState<Profile[]>([]);
+  const [selected, setSelected] = useState<Profile | null>(null);
+  const [newProfile, setNewProfile] = useState(false);
+  const [fullName, setFullName] = useState('');
+  const [email, setEmail] = useState('');
+  const [chains, setChains] = useState<StockChain[]>([]);
+  const [chainId, setChainId] = useState('');
+  const [quantity, setQuantity] = useState(1);
+  const [payment, setPayment] = useState<'paid' | 'unpaid'>('paid');
+  const [busy, setBusy] = useState(false);
+  const [lastSale, setLastSale] = useState('');
+
+  async function loadChains() {
+    try {
+      const data = await api.stock();
+      const active = data.chains.filter((c) => c.active);
+      setChains(active);
+      if (active.length > 0 && !active.some((c) => c.id === chainId)) {
+        setChainId(active[0].id);
+      }
+    } catch (err) {
+      fail(err);
+    }
+  }
+
+  useEffect(() => {
+    void loadChains();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (newProfile || selected) return;
+    const q = query.trim();
+    if (q.length < 2) {
+      setResults([]);
+      return;
+    }
+    const timer = setTimeout(() => {
+      api
+        .searchUsers(q)
+        .then(({ users }) => setResults(users))
+        .catch(fail);
+    }, 300);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [query, newProfile, selected]);
+
+  const chain = chains.find((c) => c.id === chainId);
+  const totalCents = chain ? chain.price_cents * quantity : 0;
+  const personReady = newProfile
+    ? fullName.trim().length > 0 && email.trim().length > 0
+    : selected !== null;
+  const canSell =
+    personReady && chain !== undefined && quantity >= 1 && quantity <= chain.available;
+
+  async function sell() {
+    if (!chain) return;
+    const personLabel = newProfile
+      ? `${fullName.trim()} (${email.trim()})`
+      : `${selected?.full_name || selected?.email}`;
+    if (
+      !window.confirm(
+        `Registrare la vendita in sede di ${quantity} ` +
+          `${quantity === 1 ? 'biglietto' : 'biglietti'} ${chain.name} a ` +
+          `${personLabel}, totale ${formatEuro(totalCents)}, ` +
+          `${payment === 'paid' ? 'già incassato' : 'da pagare'}?`,
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    try {
+      const result = await api.inPersonSale({
+        ...(newProfile
+          ? { full_name: fullName.trim(), email: email.trim() }
+          : { profile_id: selected?.id }),
+        chain_id: chain.id,
+        quantity,
+        payment,
+      });
+      const summary =
+        `Vendita registrata: ${result.tickets.length} biglietti ${chain.name} a ` +
+        `${result.profile.full_name || result.profile.email}, ` +
+        `${formatEuro(result.total_cents)} ` +
+        `${payment === 'paid' ? 'incassati' : 'da pagare'}.` +
+        (result.profile_created
+          ? ' Profilo senza account creato: si aggancerà alla registrazione con la stessa email.'
+          : newProfile && !result.profile.has_login
+            ? ' Profilo esistente riusato (nessun doppione).'
+            : '');
+      setLastSale(summary);
+      notify(summary);
+      setSelected(null);
+      setQuery('');
+      setResults([]);
+      setFullName('');
+      setEmail('');
+      setNewProfile(false);
+      setQuantity(1);
+      await loadChains();
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="rounded-lg bg-white p-6 shadow">
+      <h2 className="mb-2 font-semibold">Vendita in sede</h2>
+      <p className="mb-4 text-sm text-slate-600">
+        Per chi compra di persona: cerca il socio oppure crea il suo profilo con
+        nome ed email. Se non ha ancora un account, il profilo si aggancerà da
+        solo quando si registrerà con la stessa email e la parola chiave:
+        niente password da consegnare.
+      </p>
+
+      <div className="space-y-4">
+        <div className="flex flex-wrap gap-2">
+          <button
+            className={!newProfile ? buttonClass : ghostButtonClass}
+            onClick={() => setNewProfile(false)}
+          >
+            Socio esistente
+          </button>
+          <button
+            className={newProfile ? buttonClass : ghostButtonClass}
+            onClick={() => {
+              setNewProfile(true);
+              setSelected(null);
+            }}
+          >
+            Nuovo profilo
+          </button>
+        </div>
+
+        {!newProfile ? (
+          selected ? (
+            <div className="flex flex-wrap items-center gap-3 rounded border border-slate-200 p-3 text-sm">
+              <span>
+                <strong>{selected.full_name || selected.email}</strong>{' '}
+                <span className="text-slate-500">{selected.email}</span>
+                {!selected.has_login && (
+                  <span className="ml-2 rounded bg-slate-200 px-2 py-0.5 text-xs font-medium text-slate-600">
+                    senza account
+                  </span>
+                )}
+              </span>
+              <button
+                className={`${ghostButtonClass} ml-auto`}
+                onClick={() => setSelected(null)}
+              >
+                Cambia socio
+              </button>
+            </div>
+          ) : (
+            <div>
+              <label className="block text-sm">
+                <span className="mb-1 block font-medium">Cerca per nome o email</span>
+                <input
+                  className={`${inputClass} w-full`}
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="Es. Rossi oppure mario.rossi@…"
+                />
+              </label>
+              {results.length > 0 && (
+                <ul className="mt-2 divide-y divide-slate-100 rounded border border-slate-200">
+                  {results.map((user) => (
+                    <li key={user.id}>
+                      <button
+                        className="flex w-full flex-wrap items-center gap-x-3 px-3 py-2 text-left text-sm hover:bg-slate-50"
+                        onClick={() => setSelected(user)}
+                      >
+                        <span className="font-medium">
+                          {user.full_name || user.email}
+                        </span>
+                        <span className="text-xs text-slate-500">{user.email}</span>
+                        {!user.has_login && (
+                          <span className="rounded bg-slate-200 px-2 py-0.5 text-xs font-medium text-slate-600">
+                            senza account
+                          </span>
+                        )}
+                        {!user.active && user.has_login && (
+                          <span className="text-xs text-amber-700">non attivo</span>
+                        )}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {query.trim().length >= 2 && results.length === 0 && (
+                <p className="mt-2 text-sm text-slate-500">
+                  Nessun socio trovato: usa “Nuovo profilo”.
+                </p>
+              )}
+            </div>
+          )
+        ) : (
+          <div className="grid gap-4 sm:grid-cols-2">
+            <label className="block text-sm">
+              <span className="mb-1 block font-medium">Nome e cognome</span>
+              <input
+                className={`${inputClass} w-full`}
+                value={fullName}
+                onChange={(e) => setFullName(e.target.value)}
+                placeholder="Es. Mario Rossi"
+              />
+            </label>
+            <label className="block text-sm">
+              <span className="mb-1 block font-medium">Email</span>
+              <input
+                type="email"
+                className={`${inputClass} w-full`}
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="mario.rossi@esempio.it"
+              />
+            </label>
+            <p className="text-xs text-slate-500 sm:col-span-2">
+              Se l’email esiste già, il profilo viene riusato: nessun doppione.
+            </p>
+          </div>
+        )}
+
+        <div className="grid gap-4 sm:grid-cols-3">
+          <label className="block text-sm">
+            <span className="mb-1 block font-medium">Catena</span>
+            <select
+              className={`${inputClass} w-full`}
+              value={chainId}
+              onChange={(e) => setChainId(e.target.value)}
+            >
+              {chains.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} — {formatEuro(c.price_cents)} · disponibili {c.available}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="block text-sm">
+            <span className="mb-1 block font-medium">Quantità</span>
+            <input
+              type="number"
+              min={1}
+              max={100}
+              className={`${inputClass} w-full`}
+              value={quantity}
+              onChange={(e) =>
+                setQuantity(Math.max(1, Number(e.target.value) || 1))
+              }
+            />
+          </label>
+          <fieldset className="text-sm">
+            <legend className="mb-1 font-medium">Pagamento</legend>
+            <div className="flex gap-4 pt-2">
+              <label className="flex items-center gap-2">
+                <input
+                  type="radio"
+                  name="pagamento-sede"
+                  checked={payment === 'paid'}
+                  onChange={() => setPayment('paid')}
+                />
+                Già incassato
+              </label>
+              <label className="flex items-center gap-2">
+                <input
+                  type="radio"
+                  name="pagamento-sede"
+                  checked={payment === 'unpaid'}
+                  onChange={() => setPayment('unpaid')}
+                />
+                Da pagare
+              </label>
+            </div>
+          </fieldset>
+        </div>
+
+        {chain && quantity > chain.available && (
+          <p className="rounded bg-red-50 px-3 py-2 text-sm text-red-700">
+            Disponibili solo {chain.available} biglietti per {chain.name}.
+          </p>
+        )}
+
+        <div className="flex flex-wrap items-center gap-4">
+          <button className={buttonClass} disabled={busy || !canSell} onClick={sell}>
+            {busy
+              ? 'Registrazione in corso…'
+              : `Registra vendita · ${formatEuro(totalCents)}`}
+          </button>
+          <span className="text-sm text-slate-500">
+            Assegnazione FEFO: prima le scadenze più vicine.
+          </span>
+        </div>
+
+        {lastSale && (
+          <p className="rounded bg-green-50 px-3 py-2 text-sm text-green-700">
+            {lastSale}
+          </p>
+        )}
+      </div>
+    </section>
+  );
+}
+
+// --- Registro -----------------------------------------------------------------
+
+const PAYMENT_LABEL: Record<RegistryRow['payment_status'], string> = {
+  paid: 'Pagato',
+  unpaid: 'Da pagare',
+  cancelled: 'Annullata',
+};
+
+function RegistrySection({ notify, fail }: SectionProps) {
+  const [chains, setChains] = useState<Chain[]>([]);
+  const [filters, setFilters] = useState<RegistryFilters>({ page: 1, page_size: 50 });
+  const [rows, setRows] = useState<RegistryRow[] | null>(null);
+  const [totals, setTotals] = useState<RegistryTotals | null>(null);
+  const [byChain, setByChain] = useState<
+    Array<RegistryGroup & { chain_id: string; chain_name: string }>
+  >([]);
+  const [bySource, setBySource] = useState<
+    Array<RegistryGroup & { source: 'online' | 'in_person' }>
+  >([]);
+  const [includeCodes, setIncludeCodes] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  async function load(next: RegistryFilters) {
+    try {
+      const data = await api.registry(next);
+      setRows(data.rows);
+      setTotals(data.totals);
+      setByChain(data.by_chain);
+      setBySource(data.by_source);
+      setFilters({ ...next, page: data.page, page_size: data.page_size });
+    } catch (err) {
+      fail(err);
+    }
+  }
+
+  useEffect(() => {
+    api.listChains().then(({ chains }) => setChains(chains)).catch(fail);
+    void load({ page: 1, page_size: 50 });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  function applyFilters(event: React.FormEvent) {
+    event.preventDefault();
+    void load({ ...filters, page: 1 });
+  }
+
+  async function exportCsv() {
+    if (
+      includeCodes &&
+      !window.confirm(
+        'L’export includerà i codici voucher completi: quel file contiene ' +
+          'biglietti utilizzabili da chiunque lo apra. Continuare?',
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    try {
+      const { page: _page, page_size: _pageSize, ...exportFilters } = filters;
+      await api.exportRegistry(exportFilters, includeCodes);
+      notify('Export CSV scaricato.');
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function cancel(row: RegistryRow) {
+    const paidWarning =
+      row.payment_status === 'paid'
+        ? ' Attenzione: era già pagata, l’eventuale rimborso va gestito fuori dal sistema.'
+        : '';
+    if (
+      !window.confirm(
+        `Annullare l’assegnazione di ${row.chain_name}` +
+          `${row.progressivo ? ` (progressivo ${row.progressivo})` : ''} a ` +
+          `${row.full_name || row.email}? Il biglietto verrà bruciato e non ` +
+          `potrà tornare a magazzino.${paidWarning}`,
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    try {
+      const result = await api.cancelAssignment(row.assignment_id);
+      notify(
+        result.was_paid
+          ? 'Assegnazione annullata (era già pagata: rimborso da gestire fuori dal sistema).'
+          : 'Assegnazione annullata: debito cancellato, biglietto bruciato.',
+      );
+      await load(filters);
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const totalPages = totals
+    ? Math.max(1, Math.ceil(totals.total_rows / (filters.page_size ?? 50)))
+    : 1;
+
+  return (
+    <div className="space-y-6">
+      <section className="rounded-lg bg-white p-6 shadow">
+        <h2 className="mb-2 font-semibold">Registro vendite</h2>
+        <p className="mb-4 text-sm text-slate-600">
+          Tutte le assegnazioni, online e in sede: l’equivalente digitale del
+          foglio seriale → acquirente. L’export CSV è anche la copia di sicurezza
+          da conservare fuori dal sistema.
+        </p>
+        <form onSubmit={applyFilters} className="flex flex-wrap items-end gap-3">
+          <label className="block text-sm">
+            <span className="mb-1 block font-medium">Dal</span>
+            <input
+              type="date"
+              className={inputClass}
+              value={filters.from ?? ''}
+              onChange={(e) => setFilters({ ...filters, from: e.target.value })}
+            />
+          </label>
+          <label className="block text-sm">
+            <span className="mb-1 block font-medium">Al</span>
+            <input
+              type="date"
+              className={inputClass}
+              value={filters.to ?? ''}
+              onChange={(e) => setFilters({ ...filters, to: e.target.value })}
+            />
+          </label>
+          <label className="block text-sm">
+            <span className="mb-1 block font-medium">Catena</span>
+            <select
+              className={inputClass}
+              value={filters.chain_id ?? ''}
+              onChange={(e) => setFilters({ ...filters, chain_id: e.target.value })}
+            >
+              <option value="">Tutte</option>
+              {chains.map((chain) => (
+                <option key={chain.id} value={chain.id}>
+                  {chain.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="block text-sm">
+            <span className="mb-1 block font-medium">Stato pagamento</span>
+            <select
+              className={inputClass}
+              value={filters.payment_status ?? ''}
+              onChange={(e) =>
+                setFilters({ ...filters, payment_status: e.target.value })
+              }
+            >
+              <option value="">Tutti</option>
+              <option value="paid">Pagato</option>
+              <option value="unpaid">Da pagare</option>
+              <option value="cancelled">Annullata</option>
+            </select>
+          </label>
+          <label className="block text-sm">
+            <span className="mb-1 block font-medium">Canale</span>
+            <select
+              className={inputClass}
+              value={filters.source ?? ''}
+              onChange={(e) => setFilters({ ...filters, source: e.target.value })}
+            >
+              <option value="">Tutti</option>
+              <option value="online">Online</option>
+              <option value="in_person">In sede</option>
+            </select>
+          </label>
+          <label className="block min-w-48 flex-1 text-sm">
+            <span className="mb-1 block font-medium">Cerca socio o progressivo</span>
+            <input
+              className={`${inputClass} w-full`}
+              value={filters.q ?? ''}
+              onChange={(e) => setFilters({ ...filters, q: e.target.value })}
+              placeholder="Nome, email o progressivo"
+            />
+          </label>
+          <label className="flex items-center gap-2 pb-2 text-sm">
+            <input
+              type="checkbox"
+              checked={filters.include_cancelled ?? false}
+              onChange={(e) =>
+                setFilters({ ...filters, include_cancelled: e.target.checked })
+              }
+            />
+            Includi annullate
+          </label>
+          <button className={buttonClass}>Filtra</button>
+        </form>
+
+        {totals && (
+          <div className="mt-4 grid gap-3 sm:grid-cols-3">
+            <div className="rounded bg-green-50 p-3 text-sm">
+              <span className="block text-xs text-green-700">Incassato</span>
+              <strong className="text-lg">{formatEuro(totals.paid_cents)}</strong>{' '}
+              · {totals.paid_count} biglietti
+            </div>
+            <div className="rounded bg-amber-50 p-3 text-sm">
+              <span className="block text-xs text-amber-700">Da incassare</span>
+              <strong className="text-lg">{formatEuro(totals.unpaid_cents)}</strong>{' '}
+              · {totals.unpaid_count} biglietti
+            </div>
+            <div className="rounded bg-slate-100 p-3 text-sm">
+              <span className="block text-xs text-slate-500">Annullate</span>
+              <strong className="text-lg">{totals.cancelled_count}</strong>
+              {totals.cancelled_count > 0 &&
+                ` · ${formatEuro(totals.cancelled_cents)} esclusi dai totali`}
+            </div>
+          </div>
+        )}
+
+        {(byChain.length > 0 || bySource.length > 0) && (
+          <div className="mt-4 grid gap-4 text-sm sm:grid-cols-2">
+            <div>
+              <h3 className="mb-1 font-medium">Per catena</h3>
+              <ul className="space-y-1 text-slate-600">
+                {byChain.map((group) => (
+                  <li key={group.chain_id}>
+                    {group.chain_name}: {group.tickets_count} biglietti · incassato{' '}
+                    {formatEuro(group.paid_cents)} · da incassare{' '}
+                    {formatEuro(group.unpaid_cents)}
+                  </li>
+                ))}
+              </ul>
+            </div>
+            <div>
+              <h3 className="mb-1 font-medium">Per canale</h3>
+              <ul className="space-y-1 text-slate-600">
+                {bySource.map((group) => (
+                  <li key={group.source}>
+                    {group.source === 'in_person' ? 'In sede' : 'Online'}:{' '}
+                    {group.tickets_count} biglietti · incassato{' '}
+                    {formatEuro(group.paid_cents)} · da incassare{' '}
+                    {formatEuro(group.unpaid_cents)}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        )}
+
+        <div className="mt-4 flex flex-wrap items-center gap-4 border-t border-slate-100 pt-4">
+          <button className={buttonClass} disabled={busy} onClick={exportCsv}>
+            Esporta CSV
+          </button>
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={includeCodes}
+              onChange={(e) => setIncludeCodes(e.target.checked)}
+            />
+            Includi codici voucher
+          </label>
+          {includeCodes && (
+            <span className="text-xs font-medium text-red-700">
+              Attenzione: il file conterrà biglietti utilizzabili.
+            </span>
+          )}
+        </div>
+      </section>
+
+      <section className="rounded-lg bg-white p-6 shadow">
+        {!rows ? (
+          <p className="text-sm text-slate-500">Caricamento…</p>
+        ) : rows.length === 0 ? (
+          <p className="text-sm text-slate-500">
+            Nessuna assegnazione con questi filtri.
+          </p>
+        ) : (
+          <>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-sm">
+                <thead>
+                  <tr className="border-b border-slate-200 text-xs text-slate-500">
+                    <th className="py-2 pr-3">Data</th>
+                    <th className="py-2 pr-3">Socio</th>
+                    <th className="py-2 pr-3">Catena</th>
+                    <th className="py-2 pr-3">Progressivo</th>
+                    <th className="py-2 pr-3">Scadenza</th>
+                    <th className="py-2 pr-3">Prezzo</th>
+                    <th className="py-2 pr-3">Pagamento</th>
+                    <th className="py-2 pr-3">Canale</th>
+                    <th className="py-2">Azioni</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((row) => (
+                    <tr
+                      key={row.assignment_id}
+                      className={`border-b border-slate-100 ${
+                        row.cancelled ? 'text-slate-400' : ''
+                      }`}
+                    >
+                      <td className="py-2 pr-3">{formatDate(row.assigned_at)}</td>
+                      <td className="py-2 pr-3">
+                        <span className="block font-medium">
+                          {row.full_name || row.email}
+                        </span>
+                        <span className="block text-xs text-slate-500">
+                          {row.email}
+                          {!row.has_login && ' · senza account'}
+                        </span>
+                      </td>
+                      <td className="py-2 pr-3">{row.chain_name}</td>
+                      <td className="py-2 pr-3">{row.progressivo ?? '—'}</td>
+                      <td className="py-2 pr-3">{formatDate(row.expiry_date)}</td>
+                      <td className="py-2 pr-3">{formatEuro(row.price_cents)}</td>
+                      <td className="py-2 pr-3">
+                        {PAYMENT_LABEL[row.payment_status]}
+                      </td>
+                      <td className="py-2 pr-3">
+                        {row.source === 'in_person'
+                          ? `In sede${row.sold_by_name ? ` (${row.sold_by_name})` : ''}`
+                          : 'Online'}
+                      </td>
+                      <td className="py-2">
+                        {!row.cancelled && (
+                          <button
+                            className="rounded border border-red-300 px-2 py-1 text-xs text-red-700 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50"
+                            disabled={busy}
+                            onClick={() => cancel(row)}
+                          >
+                            Annulla
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="mt-4 flex items-center gap-3 text-sm">
+              <button
+                className={ghostButtonClass}
+                disabled={(filters.page ?? 1) <= 1}
+                onClick={() => load({ ...filters, page: (filters.page ?? 1) - 1 })}
+              >
+                Precedente
+              </button>
+              <span className="text-slate-500">
+                Pagina {filters.page ?? 1} di {totalPages} · {totals?.total_rows ?? 0}{' '}
+                assegnazioni
+              </span>
+              <button
+                className={ghostButtonClass}
+                disabled={(filters.page ?? 1) >= totalPages}
+                onClick={() => load({ ...filters, page: (filters.page ?? 1) + 1 })}
+              >
+                Successiva
+              </button>
             </div>
           </>
         )}
